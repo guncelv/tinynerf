@@ -1,10 +1,140 @@
 from typing import Callable, Tuple, List, Any
 from dataclasses import dataclass
 from functools import cached_property
-from torch.utils.cpp_extension import load
+import warnings
 import torch
 
-_cuda = load(name="_cuda", sources=['src/cuda.cu'], verbose=True)
+# Try to load the CUDA extension for accelerated NeRF weight computation.
+# Falls back to a pure PyTorch implementation when:
+#   - CUDA is not available (no GPU / no CUDA driver)
+#   - CUDA_HOME is not set / nvcc is not on PATH (no compilation toolchain)
+#   - The .cu source cannot be compiled for any other reason
+_cuda = None
+try:
+    if torch.cuda.is_available():
+        from torch.utils.cpp_extension import load
+        _cuda = load(name="_cuda", sources=['src/cuda.cu'], verbose=True)
+except Exception as e:
+    warnings.warn(
+        f"Could not compile CUDA extension: {e}\n"
+        f"Falling back to a pure PyTorch implementation (slower).\n"
+        f"To use the fast CUDA kernel, set CUDA_HOME to your CUDA toolkit "
+        f"directory and ensure nvcc is on your PATH."
+    )
+
+if _cuda is None:
+    warnings.warn(
+        "CUDA extension not available. Using pure PyTorch fallback for "
+        "NeRF weight computation. Training will be slower than with the "
+        "CUDA kernel."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure-PyTorch fallback implementations of the CUDA weight-computation kernel
+# ---------------------------------------------------------------------------
+
+def _compute_weights_fwd_fallback(
+    sigmas: torch.Tensor,
+    steps: torch.Tensor,
+    info: torch.Tensor,
+    threshold: float,
+) -> torch.Tensor:
+    """Vectorised pure-PyTorch forward for NeRF weight computation.
+
+    Reproduces the behaviour of ``kernel_compute_weights_fwd`` in cuda.cu
+    using segmented log-cumsum to avoid per-ray Python loops.
+    """
+    n_total = sigmas.size(0)
+    n_rays = info.size(0)
+    device = sigmas.device
+    dtype = sigmas.dtype
+
+    if n_total == 0:
+        return torch.zeros_like(sigmas)
+
+    ray_starts = info[:, 0].long()
+    ray_counts = info[:, 1].long()
+
+    # Per-sample ray membership
+    ray_idx = torch.repeat_interleave(
+        torch.arange(n_rays, device=device), ray_counts
+    )
+
+    # alpha_k = exp(-sigma_k * step_k)
+    alpha = torch.exp(-sigmas * steps)
+
+    # --- Segmented cumprod of alpha (shifted by 1) via log-cumsum ----------
+    log_alpha = torch.log(alpha.clamp(min=1e-30))
+    global_cumsum = torch.cumsum(log_alpha, dim=0)
+
+    # shifted[k] = sum_{j < k} log_alpha[j],  shifted[0] = 0
+    shifted = torch.zeros(n_total + 1, device=device, dtype=dtype)
+    shifted[1:] = global_cumsum
+
+    # Transmittance:  T_k = prod_{j=ray_start}^{k-1} alpha_j
+    log_T = shifted[:n_total] - shifted[ray_starts[ray_idx]]
+    T = torch.exp(log_T)
+
+    weights = T * (1.0 - alpha)
+
+    # Early-termination mask (same semantics as the CUDA kernel)
+    if threshold > 0:
+        weights = weights * (T > threshold).to(dtype)
+
+    return weights
+
+
+def _compute_weights_bwd_fallback(
+    sigmas: torch.Tensor,
+    steps: torch.Tensor,
+    info: torch.Tensor,
+    weights: torch.Tensor,
+    grad_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Vectorised pure-PyTorch backward for NeRF weight computation.
+
+    Reproduces the behaviour of ``kernel_compute_weights_bwd`` in cuda.cu.
+    """
+    n_total = sigmas.size(0)
+    n_rays = info.size(0)
+    device = sigmas.device
+    dtype = sigmas.dtype
+
+    if n_total == 0:
+        return torch.zeros_like(sigmas)
+
+    ray_starts = info[:, 0].long()
+    ray_counts = info[:, 1].long()
+    ray_idx = torch.repeat_interleave(
+        torch.arange(n_rays, device=device), ray_counts
+    )
+
+    wg = weights * grad_weights
+
+    # --- Per-ray suffix sum of wg starting *after* position k ---------------
+    #   suffix_from_next[k] = sum_{j > k, same ray} wg[j]
+    #                       = ray_total - prefix_inclusive[k]
+    ray_totals = torch.zeros(n_rays, device=device, dtype=dtype)
+    ray_totals.scatter_add_(0, ray_idx, wg)
+
+    global_prefix = torch.cumsum(wg, dim=0)
+    shifted_prefix = torch.zeros(n_total + 1, device=device, dtype=dtype)
+    shifted_prefix[1:] = global_prefix
+    prefix_within_ray = global_prefix - shifted_prefix[ray_starts[ray_idx]]
+    suffix_from_next = ray_totals[ray_idx] - prefix_within_ray
+
+    # --- Segmented cumprod of alpha (NOT shifted) = T_{k+1} ----------------
+    alpha = torch.exp(-sigmas * steps)
+    log_alpha = torch.log(alpha.clamp(min=1e-30))
+    global_log_cumsum = torch.cumsum(log_alpha, dim=0)
+    shifted_log = torch.zeros(n_total + 1, device=device, dtype=dtype)
+    shifted_log[1:] = global_log_cumsum
+    log_T_next = global_log_cumsum - shifted_log[ray_starts[ray_idx]]
+    T_next = torch.exp(log_T_next)
+
+    grad_sigmas = steps * (-suffix_from_next + T_next * grad_weights)
+    return grad_sigmas
 
 """UTILS: Scene contraction, Ray marching strategies, and Occupancy grid"""
 
@@ -195,7 +325,10 @@ class NerfWeights(torch.autograd.Function):
         sigmas = sigmas.contiguous()
         steps = steps.contiguous()
         info = info.contiguous()
-        weights = _cuda.compute_weights_fwd(sigmas, steps, info, threshold) # type: ignore
+        if _cuda is not None and sigmas.is_cuda:
+            weights = _cuda.compute_weights_fwd(sigmas, steps, info, threshold) # type: ignore
+        else:
+            weights = _compute_weights_fwd_fallback(sigmas, steps, info, threshold)
         ctx.save_for_backward(sigmas, steps, info, weights)
         return weights 
 
@@ -203,7 +336,10 @@ class NerfWeights(torch.autograd.Function):
     def backward(ctx: Any, grad_weights: torch.Tensor): # type: ignore
         grad_weights = grad_weights.contiguous()
         sigmas, steps, info, weights = ctx.saved_tensors
-        grad_sigmas = _cuda.compute_weights_bwd(sigmas, steps, info, weights, grad_weights) # type: ignore
+        if _cuda is not None and sigmas.is_cuda:
+            grad_sigmas = _cuda.compute_weights_bwd(sigmas, steps, info, weights, grad_weights) # type: ignore
+        else:
+            grad_sigmas = _compute_weights_bwd_fallback(sigmas, steps, info, weights, grad_weights)
         return grad_sigmas, None, None, None
 
 class NerfRenderer(torch.nn.Module):
