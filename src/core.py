@@ -1,10 +1,92 @@
 from typing import Callable, Tuple, List, Any
 from dataclasses import dataclass
 from functools import cached_property
-from torch.utils.cpp_extension import load
+from pathlib import Path
+import os
+import shutil
+import warnings
+from torch.utils.cpp_extension import load, CUDA_HOME
 import torch
 
-_cuda = load(name="_cuda", sources=['src/cuda.cu'], verbose=True)
+
+def _discover_cuda_home() -> str | None:
+    """Best-effort CUDA toolkit discovery for extension builds."""
+    if CUDA_HOME:
+        return str(CUDA_HOME)
+    env_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    if env_home:
+        return env_home
+    nvcc_path = shutil.which("nvcc")
+    if not nvcc_path:
+        return None
+    # nvcc is generally <cuda_home>/bin/nvcc(.exe)
+    return str(Path(nvcc_path).resolve().parent.parent)
+
+
+def _load_cuda_extension() -> Any | None:
+    """
+    Load CUDA extension when CUDA runtime and toolkit are available.
+    Falls back to a PyTorch implementation if loading fails.
+    """
+    if not torch.cuda.is_available():
+        return None
+
+    cuda_home = _discover_cuda_home()
+    if cuda_home is None:
+        warnings.warn(
+            "CUDA runtime detected but CUDA toolkit was not found. "
+            "Set CUDA_HOME/CUDA_PATH if you want the custom CUDA extension; "
+            "falling back to a PyTorch implementation.",
+            RuntimeWarning,
+        )
+        return None
+
+    os.environ.setdefault("CUDA_HOME", cuda_home)
+    source_path = str((Path(__file__).resolve().parent / "cuda.cu"))
+
+    try:
+        return load(name="_cuda", sources=[source_path], verbose=False)
+    except Exception as exc:  # pragma: no cover - depends on local CUDA toolchain
+        warnings.warn(
+            f"Failed to load CUDA extension ({exc}). Falling back to a PyTorch implementation.",
+            RuntimeWarning,
+        )
+        return None
+
+
+_cuda = _load_cuda_extension()
+
+
+def _compute_weights_torch(
+    sigmas: torch.Tensor,
+    steps: torch.Tensor,
+    info: torch.Tensor,
+    threshold: float,
+) -> torch.Tensor:
+    """
+    Pure PyTorch fallback for NeRF transmittance/weights computation.
+    Mirrors the CUDA kernel behavior, including early termination.
+    """
+    weights = torch.zeros_like(sigmas)
+    one = torch.ones(1, device=sigmas.device, dtype=sigmas.dtype)
+
+    for ray_start, ray_count in info.tolist():
+        start = int(ray_start)
+        count = int(ray_count)
+        if count <= 0:
+            continue
+        end = start + count
+        ray_sigmas = sigmas[start:end]
+        ray_steps = steps[start:end]
+
+        trans_decay = torch.exp(-ray_sigmas * ray_steps)
+        transmittance = torch.cumprod(torch.cat([one, trans_decay[:-1]], dim=0), dim=0)
+        ray_weights = transmittance * (1.0 - trans_decay)
+        if threshold > 0:
+            ray_weights = torch.where(transmittance > threshold, ray_weights, torch.zeros_like(ray_weights))
+        weights[start:end] = ray_weights
+
+    return weights
 
 """UTILS: Scene contraction, Ray marching strategies, and Occupancy grid"""
 
@@ -239,7 +321,20 @@ class NerfRenderer(torch.nn.Module):
             samples_features = self.feature_module(packed_samples[:,:3])
             samples_sigmas = self.sigma_decoder(samples_features).ravel()
 
-            weights: torch.Tensor = NerfWeights.apply(samples_sigmas, packed_samples[:,6], packing_info, early_termination_threshold) # type: ignore
+            if _cuda is not None and samples_sigmas.is_cuda:
+                weights: torch.Tensor = NerfWeights.apply( # type: ignore
+                    samples_sigmas,
+                    packed_samples[:, 6],
+                    packing_info,
+                    early_termination_threshold,
+                )
+            else:
+                weights = _compute_weights_torch(
+                    samples_sigmas,
+                    packed_samples[:, 6],
+                    packing_info,
+                    early_termination_threshold,
+                )
             mask = weights > 0.
 
             if not mask.any():
